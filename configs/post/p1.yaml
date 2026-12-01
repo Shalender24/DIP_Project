@@ -1,0 +1,5 @@
+method: P1
+description: Unsharp masking
+blur_sigma: 1.5
+amount: 0.5
+clip_humidity: true

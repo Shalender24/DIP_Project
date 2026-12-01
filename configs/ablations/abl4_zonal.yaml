@@ -1,0 +1,7 @@
+base_config: ../c1.yaml
+ablation_id: abl4_zonal
+eval:
+  bands:
+    tropics: [-20, 20]
+    midlat: [20, 60]
+    polar: [60, 90]

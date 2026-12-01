@@ -1,0 +1,5 @@
+method: P2
+description: Wiener-style spectral restoration
+fit_split: val
+snr_prior: 10.0
+clip_humidity: true

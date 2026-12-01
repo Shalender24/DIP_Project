@@ -1,0 +1,5 @@
+base_config: ../c1.yaml
+ablation_id: abl3_inloop
+postprocessing:
+  mode: in_loop_recursive
+  p1_alpha: 0.15

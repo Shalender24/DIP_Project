@@ -1,0 +1,21 @@
+# Note for NVIDIA RTX 50-series (Blackwell, Compute Capability 12.0):
+# CUDA 12.6 wheels do not contain sm_120 kernels. Use the CUDA 13.0 wheel:
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130 --force-reinstall
+
+torch>=2.4.0
+numpy>=1.26.0
+scipy>=1.11.0
+xarray>=2023.10.0
+zarr>=2.16.0
+dask>=2023.10.0
+gcsfs>=2023.10.0
+fsspec>=2023.10.0
+matplotlib>=3.8.0
+cartopy>=0.22.0
+pyyaml>=6.0.1
+tqdm>=4.66.0
+pandas>=2.1.0
+tensorboard>=2.15.0
+wandb>=0.16.0
+pytest>=8.0.0
+ruff>=0.3.0

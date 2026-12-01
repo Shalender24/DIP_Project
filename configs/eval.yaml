@@ -1,0 +1,12 @@
+base_config: base.yaml
+eval_lead_times_hours: [6, 12, 24, 48, 72, 96, 120, 144, 168, 240]
+primary_fields:
+  - { variable: geopotential, level: 500, name: Z500 }
+  - { variable: temperature, level: 850, name: T850 }
+  - { variable: specific_humidity, level: 700, name: Q700 }
+bootstrap:
+  n_boot: 1000
+  block_length_days: 7
+  confidence_interval: 0.95
+output_dir: results/metrics
+figure_dir: results/figures

@@ -1,0 +1,48 @@
+seed: 0
+data:
+  raw_path: data/raw/era5_1p5.zarr
+  processed_dir: data/processed
+  stats_dir: data/stats
+  climatology_path: data/raw/climatology.zarr
+  ifs_hres_path: data/raw/ifs_hres.zarr
+  remote:
+    era5_path: "gs://weatherbench2/datasets/era5/1959-2023_01_10-6h-240x121_equiangular_with_poles_conservative.zarr"
+    climatology_path: "gs://weatherbench2/datasets/era5-hourly-climatology/1990-2019_6h_240x121_equiangular_with_poles_conservative.zarr"
+    ifs_hres_path: "gs://weatherbench2/datasets/hres/2016-2022-0012-240x121_equiangular_with_poles_conservative.zarr"
+  splits:
+    train: [2010, 2016]
+    val: [2017, 2018]
+    test: [2020]
+  resolution: [121, 240]
+  pressure_levels: [50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000]
+  variables:
+    - temperature
+    - geopotential
+    - specific_humidity
+    - u_component_of_wind
+    - v_component_of_wind
+    - vertical_velocity
+  k_c: 16
+  mask_type: sharp
+  c2_variant: C2b
+  clip_zscore: 10.0
+
+model:
+  hidden_dim: 256
+  processor_layers: 6
+  mesh_level: 5
+  num_output_channels: 78
+
+train:
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  batch_size: 2
+  epochs: 40
+  precision: bf16
+  grad_clip: 1.0
+  device: cuda
+
+input_condition: C0
+logging:
+  backend: tensorboard
+  dir: results/logs

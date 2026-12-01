@@ -1,0 +1,4 @@
+base_config: base.yaml
+input_condition: C2
+model:
+  in_channels: 468

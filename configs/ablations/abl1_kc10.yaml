@@ -1,0 +1,4 @@
+base_config: ../c1.yaml
+ablation_id: abl1_kc28
+data:
+  k_c: 28
