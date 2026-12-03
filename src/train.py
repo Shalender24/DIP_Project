@@ -95,46 +95,20 @@ def compute_physical_rmse(
 ) -> Dict[str, float]:
     """Compute physical-unit latitude-weighted RMSE for key diagnostic variables.
 
-    - Z500: geopotential height in gpm (m)
-    - T850: temperature in Kelvin (K)
-    - Q700: specific humidity in g/kg
-
-    Args:
-        pred_zscore: (B, 78, 64, 128) in z-score units
-        target_zscore: (B, 78, 64, 128) in z-score units
-        mean: (78,)
-        std: (78,)
-        lat_w: (64, 1) or (64,)
-
-    Returns:
-        Dictionary of RMSE values in physical units.
+    Slices only the 3 evaluated channels (Z500, T850, Q700) to avoid allocating
+    full 78-channel denormalized tensors in host/GPU RAM.
     """
-    view_shape = [1, 78, 1, 1]
-    m = mean.view(*view_shape).to(dtype=pred_zscore.dtype, device=pred_zscore.device)
-    s = std.view(*view_shape).to(dtype=pred_zscore.dtype, device=pred_zscore.device)
+    w = lat_w.view(1, -1, 1).to(dtype=torch.float32, device=pred_zscore.device)
 
-    # Denormalize to ERA5 physical units
-    pred_phys = pred_zscore * s + m
-    target_phys = target_zscore * s + m
-
-    w = lat_w.view(1, 1, -1, 1).to(dtype=pred_zscore.dtype, device=pred_zscore.device)
-
-    # 1. Z500 (index 20) -> gpm
-    z_diff = (pred_phys[:, Z500_IDX : Z500_IDX + 1] - target_phys[:, Z500_IDX : Z500_IDX + 1]) / G_ACCEL
-    z_rmse = torch.sqrt(torch.mean(w * (z_diff ** 2))).item()
-
-    # 2. T850 (index 10) -> K
-    t_diff = pred_phys[:, T850_IDX : T850_IDX + 1] - target_phys[:, T850_IDX : T850_IDX + 1]
-    t_rmse = torch.sqrt(torch.mean(w * (t_diff ** 2))).item()
-
-    # 3. Q700 (index 35) -> g/kg (kg/kg * 1000)
-    q_diff = (pred_phys[:, Q700_IDX : Q700_IDX + 1] - target_phys[:, Q700_IDX : Q700_IDX + 1]) * 1000.0
-    q_rmse = torch.sqrt(torch.mean(w * (q_diff ** 2))).item()
+    def _channel_rmse(idx: int, scale: float = 1.0) -> float:
+        s_c = std[idx].to(dtype=torch.float32, device=pred_zscore.device)
+        diff = (pred_zscore[:, idx].float() - target_zscore[:, idx].float()) * s_c * scale
+        return float(torch.sqrt(torch.mean(w * (diff ** 2))).item())
 
     return {
-        "z500_rmse": float(z_rmse),
-        "t850_rmse": float(t_rmse),
-        "q700_rmse": float(q_rmse),
+        "z500_rmse": _channel_rmse(Z500_IDX, scale=1.0 / G_ACCEL),
+        "t850_rmse": _channel_rmse(T850_IDX, scale=1.0),
+        "q700_rmse": _channel_rmse(Q700_IDX, scale=1000.0),
     }
 
 
@@ -251,6 +225,8 @@ def evaluate_validation(
     c2_matrix: Optional[torch.Tensor],
     device: torch.device,
     max_val_batches: Optional[int] = None,
+    mask_type: str = "sharp",
+    c2_variant: str = "C2b",
 ) -> Dict[str, float]:
     """Evaluate 1-step validation loss and 5-day (20-step) autoregressive rollout RMSE."""
     model.eval()
@@ -264,10 +240,15 @@ def evaluate_validation(
     lat_w = torch.from_numpy(stats["lat_weights"]).cpu().float()
     latitudes = stats["latitudes"]
 
+    eval_indices = [Z500_IDX, T850_IDX, Q700_IDX]
+    eval_scales = [1.0 / G_ACCEL, 1.0, 1000.0]
+    rs_eval = residual_scale[eval_indices].view(1, 3, 1, 1)
+    w2d = lat_w.view(1, -1, 1)
+
     total_1step_loss = 0.0
     count_1step = 0
-    all_1step_pred_states = []
-    all_1step_true_states = []
+    sq_err_sums = [0.0, 0.0, 0.0]
+    total_spatial_elems = 0
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader):
@@ -276,7 +257,7 @@ def evaluate_validation(
             inp = batch["input"].to(device, non_blocking=True)
             target_resid = batch["target_residual"].to(device, non_blocking=True)
             x_curr = batch["x_curr"].to(device, non_blocking=True)
-            targets = batch["targets"]  # (B, 1, 78, 64, 128) on CPU
+            targets = batch["targets"]  # (B, 1, 78, H, W) on CPU
 
             # 1-step forward pass
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
@@ -286,23 +267,24 @@ def evaluate_validation(
             total_1step_loss += loss.item() * inp.shape[0]
             count_1step += inp.shape[0]
 
-            # Advance 1-step state in z-score units, move immediately to CPU
-            rs = residual_scale.view(1, 78, 1, 1)
-            pred_next = (x_curr + pred_resid * rs).detach().cpu()
-            true_next = targets[:, 0].detach().cpu()
+            # Accumulate 1-step physical MSE streaming over the 3 eval channels (avoids 40+ GiB RAM spike)
+            pred_next_3 = (x_curr[:, eval_indices] + pred_resid[:, eval_indices] * rs_eval).detach().float().cpu()
+            true_next_3 = targets[:, 0, eval_indices].detach().float().cpu()
 
-            if len(all_1step_pred_states) < 100:
-                all_1step_pred_states.append(pred_next)
-                all_1step_true_states.append(true_next)
+            for i, ch_idx in enumerate(eval_indices):
+                diff = (pred_next_3[:, i] - true_next_3[:, i]) * std[ch_idx] * eval_scales[i]
+                sq_err_sums[i] += float(torch.sum(w2d * (diff ** 2)).item())
+            total_spatial_elems += pred_next_3.shape[0] * pred_next_3.shape[2] * pred_next_3.shape[3]
 
     val_1step_loss = total_1step_loss / max(1, count_1step)
+    denom = max(1, total_spatial_elems)
+    rmse_1step = {
+        "z500_rmse": math.sqrt(sq_err_sums[0] / denom),
+        "t850_rmse": math.sqrt(sq_err_sums[1] / denom),
+        "q700_rmse": math.sqrt(sq_err_sums[2] / denom),
+    }
 
-    # Compute 1-step physical RMSEs on CPU
-    p_1s = torch.cat(all_1step_pred_states, dim=0)
-    t_1s = torch.cat(all_1step_true_states, dim=0)
-    rmse_1step = compute_physical_rmse(p_1s, t_1s, mean, std, lat_w)
-
-    # 5-day Rollout Evaluation
+    # 5-day Rollout Evaluation (store only the 3 evaluated channels on CPU)
     rollout_pred_5d = []
     rollout_true_5d = []
 
@@ -314,7 +296,7 @@ def evaluate_validation(
             for batch in rollout_loader:
                 sub_prev = batch["x_prev"].to(device)
                 sub_curr = batch["x_curr"].to(device)
-                sub_targets = batch["targets"]  # (B, 20, 78, 64, 128) on CPU
+                sub_targets = batch["targets"]  # (B, 20, 78, H, W) on CPU
 
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                     rollout_preds = autoregressive_rollout(
@@ -327,37 +309,31 @@ def evaluate_validation(
                         residual_scale=residual_scale,
                         high_std=high_std,
                         c2_matrix=c2_matrix,
+                        mask_type=mask_type,
+                        c2_variant=c2_variant,
                     )
-                # rollout_preds is already on CPU
-                rollout_pred_5d.append(rollout_preds[:, 19])
-                rollout_true_5d.append(sub_targets[:, 19].detach().cpu())
+                # Keep only the 3 evaluation channels at Day 5
+                rollout_pred_5d.append(rollout_preds[:, 19, eval_indices])
+                rollout_true_5d.append(sub_targets[:, 19, eval_indices].detach().cpu())
 
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
     if rollout_pred_5d:
-        p_5d = torch.cat(rollout_pred_5d, dim=0)
-        t_5d = torch.cat(rollout_true_5d, dim=0)
-        rmse_5day = compute_physical_rmse(p_5d, t_5d, mean, std, lat_w)
+        p_5d = torch.cat(rollout_pred_5d, dim=0).float()
+        t_5d = torch.cat(rollout_true_5d, dim=0).float()
+        rmse_5day = {}
+        for i, (name, ch_idx) in enumerate(zip(["z500_rmse", "t850_rmse", "q700_rmse"], eval_indices)):
+            diff = (p_5d[:, i] - t_5d[:, i]) * std[ch_idx] * eval_scales[i]
+            rmse_5day[name] = float(torch.sqrt(torch.mean(w2d * (diff ** 2))).item())
 
         # Spectral retention on Z500 at 5 days
-        p_z500_np = (p_5d[:, Z500_IDX].float().numpy() * std[Z500_IDX].item() + mean[Z500_IDX].item()) / G_ACCEL
-        t_z500_np = (t_5d[:, Z500_IDX].float().numpy() * std[Z500_IDX].item() + mean[Z500_IDX].item()) / G_ACCEL
+        p_z500_np = (p_5d[:, 0].numpy() * std[Z500_IDX].item() + mean[Z500_IDX].item()) / G_ACCEL
+        t_z500_np = (t_5d[:, 0].numpy() * std[Z500_IDX].item() + mean[Z500_IDX].item()) / G_ACCEL
         high_k_retention_z500 = compute_spectral_retention(p_z500_np, t_z500_np, latitudes, k_c=k_c)
     else:
         rmse_5day = {"z500_rmse": 0.0, "t850_rmse": 0.0, "q700_rmse": 0.0}
         high_k_retention_z500 = 1.0
-
-    return {
-        "val_loss": val_1step_loss,
-        "val_z500_rmse_1step": rmse_1step["z500_rmse"],
-        "val_t850_rmse_1step": rmse_1step["t850_rmse"],
-        "val_q700_rmse_1step": rmse_1step["q700_rmse"],
-        "val_z500_rmse_5day": rmse_5day["z500_rmse"],
-        "val_t850_rmse_5day": rmse_5day["t850_rmse"],
-        "val_q700_rmse_5day": rmse_5day["q700_rmse"],
-        "high_k_retention_z500_5d": high_k_retention_z500,
-    }
 
     return {
         "val_loss": val_1step_loss,
@@ -410,6 +386,8 @@ def train_stage_a(
     stats_path = Path(cfg.get("data", {}).get("stats_dir", "data/stats")) / "state_stats.npz"
     stats = load_stats(stats_path)
     k_c = cfg.get("data", {}).get("k_c", 8)
+    mask_type = cfg.get("data", {}).get("mask_type", "sharp")
+    c2_variant = cfg.get("data", {}).get("c2_variant", cfg.get("c2_variant", "C2b"))
 
     c2_matrix = None
     if "C2" in condition:
@@ -425,6 +403,8 @@ def train_stage_a(
         processed_dir=cfg.get("data", {}).get("processed_dir", "data/processed"),
         stats_path=stats_path,
         k_c=k_c,
+        c2_variant=c2_variant,
+        mask_type=mask_type,
     )
     # Val dataset uses n_steps=1 for fast, lightweight 1-step validation
     val_dataset = WeatherDataset(
@@ -434,6 +414,8 @@ def train_stage_a(
         processed_dir=cfg.get("data", {}).get("processed_dir", "data/processed"),
         stats_path=stats_path,
         k_c=k_c,
+        c2_variant=c2_variant,
+        mask_type=mask_type,
     )
 
     # Dedicated small rollout dataset with n_steps=20 for 5-day evaluation
@@ -444,6 +426,8 @@ def train_stage_a(
         processed_dir=cfg.get("data", {}).get("processed_dir", "data/processed"),
         stats_path=stats_path,
         k_c=k_c,
+        c2_variant=c2_variant,
+        mask_type=mask_type,
     )
     n_rollout = min(val_subset_size, len(rollout_raw_dataset))
     rollout_dataset = torch.utils.data.Subset(rollout_raw_dataset, range(n_rollout))
@@ -580,6 +564,8 @@ def train_stage_a(
             c2_matrix=c2_matrix,
             device=device,
             max_val_batches=max_val_batches,
+            mask_type=mask_type,
+            c2_variant=c2_variant,
         )
 
         logger.info(
@@ -686,6 +672,8 @@ def train_stage_b(
     stats_path = Path(cfg.get("data", {}).get("stats_dir", "data/stats")) / "state_stats.npz"
     stats = load_stats(stats_path)
     k_c = cfg.get("data", {}).get("k_c", 8)
+    mask_type = cfg.get("data", {}).get("mask_type", "sharp")
+    c2_variant = cfg.get("data", {}).get("c2_variant", cfg.get("c2_variant", "C2b"))
 
     c2_matrix = None
     if "C2" in condition:
@@ -732,6 +720,8 @@ def train_stage_b(
         processed_dir=cfg.get("data", {}).get("processed_dir", "data/processed"),
         stats_path=stats_path,
         k_c=k_c,
+        c2_variant=c2_variant,
+        mask_type=mask_type,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -747,6 +737,8 @@ def train_stage_b(
         processed_dir=cfg.get("data", {}).get("processed_dir", "data/processed"),
         stats_path=stats_path,
         k_c=k_c,
+        c2_variant=c2_variant,
+        mask_type=mask_type,
     )
     n_rollout = min(val_subset_size, len(rollout_raw_dataset))
     rollout_dataset = torch.utils.data.Subset(rollout_raw_dataset, range(n_rollout))
@@ -772,6 +764,8 @@ def train_stage_b(
             processed_dir=cfg.get("data", {}).get("processed_dir", "data/processed"),
             stats_path=stats_path,
             k_c=k_c,
+            c2_variant=c2_variant,
+            mask_type=mask_type,
         )
         train_loader = DataLoader(
             train_dataset,
@@ -805,6 +799,8 @@ def train_stage_b(
                         residual_scale=residual_scale,
                         high_std=high_std,
                         c2_matrix=c2_matrix,
+                        mask_type=mask_type,
+                        c2_variant=c2_variant,
                         use_checkpointing=True,
                     )
 
@@ -836,6 +832,8 @@ def train_stage_b(
                 k_c=k_c,
                 c2_matrix=c2_matrix,
                 device=device,
+                mask_type=mask_type,
+                c2_variant=c2_variant,
             )
 
             logger.info(

@@ -146,3 +146,60 @@ def test_build_optimizer_and_scheduler():
         sched.step()
     # Should decay to minimum threshold
     assert sched.get_last_lr()[0] < 1e-4
+
+
+def test_evaluate_validation_streaming_matches_physical_rmse():
+    """Verify streaming evaluate_validation matches compute_physical_rmse without storing 78ch batches."""
+    from torch.utils.data import DataLoader, TensorDataset
+    from src.train import evaluate_validation
+
+    class ZeroModel(nn.Module):
+        def forward(self, x):
+            B, _, H, W = x.shape
+            return torch.zeros(B, 78, H, W, dtype=x.dtype, device=x.device)
+
+    B_tot, C, H, W = 4, 78, 8, 16
+    x_curr = torch.zeros(B_tot, C, H, W)
+    targets = torch.zeros(B_tot, 1, C, H, W)
+    targets[:, 0, Z500_IDX] = G_ACCEL * 2.0  # 2.0 gpm diff
+    targets[:, 0, T850_IDX] = 1.5            # 1.5 K diff
+    targets[:, 0, Q700_IDX] = 0.004          # 4.0 g/kg diff
+
+    class DictDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return B_tot
+
+        def __getitem__(self, idx):
+            return {
+                "input": torch.zeros(156, H, W),
+                "target_residual": torch.zeros(C, H, W),
+                "x_curr": x_curr[idx],
+                "targets": targets[idx],
+            }
+
+    loader = DataLoader(DictDataset(), batch_size=2)
+    lat_w = np.ones(H, dtype=np.float32)
+    stats = {
+        "mean": np.zeros(C, dtype=np.float32),
+        "std": np.ones(C, dtype=np.float32),
+        "residual_std": np.ones(C, dtype=np.float32),
+        "high_std": np.ones(C, dtype=np.float32),
+        "lat_weights": lat_w,
+        "latitudes": np.linspace(-80, 80, H, dtype=np.float32),
+    }
+    loss_fn = LatitudeWeightedMSELoss(torch.from_numpy(lat_w))
+    metrics = evaluate_validation(
+        model=ZeroModel(),
+        val_loader=loader,
+        rollout_loader=None,
+        loss_fn=loss_fn,
+        stats=stats,
+        condition="C0",
+        k_c=16,
+        c2_matrix=None,
+        device=torch.device("cpu"),
+    )
+
+    assert math.isclose(metrics["val_z500_rmse_1step"], 2.0, rel_tol=1e-4)
+    assert math.isclose(metrics["val_t850_rmse_1step"], 1.5, rel_tol=1e-4)
+    assert math.isclose(metrics["val_q700_rmse_1step"], 4.0, rel_tol=1e-4)

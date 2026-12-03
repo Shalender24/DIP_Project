@@ -21,7 +21,7 @@ fi
 
 # 3. Compute Metrics, Block Bootstrap CIs, and Evaluate Hypotheses
 echo -e "\n[Step 3/4] Running full test set evaluation (9 combos + baselines)..."
-python -m src.evaluate --split test --seed 0 --forecast_dir results/forecasts --output_dir results/metrics
+python -m src.evaluate --split test --seed 0 --k_c 16 --forecast_dir results/forecasts --output_dir results/metrics
 
 # 4. Generate All 7 Publication Figures
 echo -e "\n[Step 4/4] Generating all 7 publication figures..."
